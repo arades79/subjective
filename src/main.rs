@@ -1,10 +1,49 @@
 use std::{
-    collections::HashMap, error::Error, fs, num::NonZeroUsize, path::PathBuf, process::Command,
-    time::Duration,
+    collections::HashMap, error::Error, fs, io::Write, num::NonZeroUsize, ops::AddAssign,
+    path::PathBuf, process::Command, time::Duration,
 };
 
-use reqwest::blocking::Client;
-use serde_json;
+use itertools::Itertools;
+use rand::seq::SliceRandom;
+use reqwest::blocking::{Client, Response};
+use serde_json::{self, json};
+
+struct Server {
+    container_id: Option<String>,
+}
+
+impl Server {
+    pub fn new() -> Self {
+        Self { container_id: None }
+    }
+    pub fn start(&mut self, model: &str) -> Result<&mut Self, Box<dyn Error>> {
+        // Stop an existing server first to prevent port conflict
+        self.stop()?;
+
+        let output = Command::new("ramalama")
+            .args(["serve", "-d", "--port", "8080", &model])
+            .output()?
+            .stdout;
+
+        let container_id = String::from_utf8(output)?;
+        self.container_id = Some(container_id);
+        Ok(self)
+    }
+    pub fn stop(&mut self) -> Result<(), Box<dyn Error>> {
+        if let Some(id) = self.container_id.take() {
+            Command::new("ramalama")
+                .args(["stop", id.trim_ascii()])
+                .output()?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop().expect("Could not stop server!")
+    }
+}
 
 use clap::Parser;
 
@@ -43,38 +82,108 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     let mut model_responses: HashMap<String, HashMap<String, Vec<String>>> = HashMap::new();
+    const API_URL: &str = "http://127.0.0.1:8080/v1";
     let client = Client::new();
+    let mut server = Server::new();
+
+    print!("Collecting responses");
+    std::io::stdout().flush()?;
 
     for model in args.model {
-        const API_URL: &str = "http://127.0.0.1:8080/v1";
-        let mut server = Command::new(format!("ramalama serve {model} --port 8080")).spawn()?;
+        server.start(&model)?;
 
-        // Give the server a moment to start
-        std::thread::sleep(std::time::Duration::from_secs(5));
+        // Wait for server to be ready
+        let cutoff_time = std::time::Instant::now() + std::time::Duration::from_mins(1);
+        loop {
+            match client
+                .get(format!("{API_URL}/health"))
+                .timeout(Duration::from_secs(1))
+                .send()
+                .and_then(Response::error_for_status)
+            {
+                Ok(_) => break,
+                Err(_) => {
+                    if std::time::Instant::now() > cutoff_time {
+                        panic!("Timed out waiting for server!")
+                    } else {
+                        std::thread::sleep(Duration::from_secs(1))
+                    }
+                }
+            }
+        }
 
         let mut prompt_responses = HashMap::new();
         for prompt in &prompts {
             let mut responses = Vec::new();
             for _ in 0..args.samples.get() {
-                let response = client
-                    .post(format!("{}/responses", API_URL))
-                    .json(&serde_json::json!({
-                        "input": prompt,
-                    }))
-                    .send()?;
+                let request = json!({
+                    "input": prompt,
+                    "instructions": args.system_prompt,
+                    "temperature": args.temperature,
+                });
+                let body: serde_json::Value = client
+                    .post(format!("{API_URL}/responses"))
+                    .json(&request)
+                    .timeout(Duration::from_mins(1))
+                    .send()?
+                    .json()?;
+                responses.push(body["output"][0]["content"][0]["text"].to_string());
 
-                let body: serde_json::Value = response.json()?;
-
-                responses.push(body["output"]["content"]["text"].to_string());
+                print!(".");
+                std::io::stdout().flush()?;
             }
-            prompt_responses.insert(prompt.clone(), responses);
+            prompt_responses.insert(prompt.to_owned(), responses);
         }
         model_responses.insert(model, prompt_responses);
-
-        server.kill()?;
+        server.stop()?;
     }
 
-    dbg!(model_responses);
+    let mut model_scores: HashMap<String, u32> = model_responses
+        .keys()
+        .map(|model| (model.to_owned(), 0))
+        .collect();
+
+    let mut matchups: Vec<(String, String)> = model_responses
+        .keys()
+        .cloned()
+        .tuple_combinations()
+        .collect();
+    matchups.shuffle(&mut rand::rng());
+
+    for (model_a, model_b) in matchups {
+        for prompt in &prompts {
+            println!("Prompt:\n{prompt}");
+            for (response_a, response_b) in model_responses[&model_a][prompt]
+                .iter()
+                .zip(model_responses[&model_b][prompt].iter())
+            {
+                let flip = rand::random_bool(0.5);
+                println!(
+                    "Response A:\n{}",
+                    if flip { &response_b } else { &response_a }
+                );
+                println!(
+                    "Response B:\n{}",
+                    if flip { &response_a } else { &response_b }
+                );
+                print!("Which response do you prefer? (a/b): ");
+                std::io::stdout().flush()?;
+                let mut choice = String::new();
+                std::io::stdin().read_line(&mut choice)?;
+                let chose_a = choice.to_ascii_lowercase().contains('a');
+                let chose_b = choice.to_ascii_lowercase().contains('b');
+                if chose_a || (chose_b && flip) {
+                    model_scores.get_mut(&model_a).unwrap().add_assign(1);
+                } else if chose_b || (chose_a && flip) {
+                    model_scores.get_mut(&model_b).unwrap().add_assign(1);
+                } else {
+                    println!("Invalid, no score added.")
+                }
+            }
+        }
+    }
+
+    dbg!(model_scores);
 
     Ok(())
 }
