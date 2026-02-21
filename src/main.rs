@@ -1,12 +1,14 @@
 use std::{
-    collections::HashMap, error::Error, fs, io::Write, num::NonZeroUsize, ops::AddAssign,
-    path::PathBuf, process::Command, time::Duration,
+    borrow::Cow, collections::HashMap, error::Error, fs, io::Write, num::NonZeroUsize,
+    ops::AddAssign, path::PathBuf, process::Command, time::Duration,
 };
 
 use itertools::Itertools;
 use rand::seq::SliceRandom;
 use reqwest::blocking::{Client, Response};
 use serde_json::{self, json};
+
+use descape::UnescapeExt;
 
 struct Server {
     container_id: Option<String>,
@@ -45,6 +47,13 @@ impl Drop for Server {
     }
 }
 
+fn unescaped(input: &impl AsRef<str>) -> Cow<'_, str> {
+    input
+        .as_ref()
+        .to_unescaped()
+        .unwrap_or(Cow::from(input.as_ref()))
+}
+
 use clap::Parser;
 
 #[derive(Parser)]
@@ -61,6 +70,7 @@ struct Cli {
     #[arg(short, long)]
     file: Vec<PathBuf>,
 
+    /// Temperature passed to model, higher will create more varied and less accurate results.
     #[arg(short, long)]
     temperature: Option<f32>,
 
@@ -97,7 +107,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         loop {
             match client
                 .get(format!("{API_URL}/health"))
-                .timeout(Duration::from_secs(1))
                 .send()
                 .and_then(Response::error_for_status)
             {
@@ -124,7 +133,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 let body: serde_json::Value = client
                     .post(format!("{API_URL}/responses"))
                     .json(&request)
-                    .timeout(Duration::from_mins(1))
+                    .timeout(Duration::from_hours(1))
                     .send()?
                     .json()?;
                 responses.push(body["output"][0]["content"][0]["text"].to_string());
@@ -150,35 +159,56 @@ fn main() -> Result<(), Box<dyn Error>> {
         .collect();
     matchups.shuffle(&mut rand::rng());
 
+    println!();
+
     for (model_a, model_b) in matchups {
         for prompt in &prompts {
             println!("Prompt:\n{prompt}");
             for (response_a, response_b) in model_responses[&model_a][prompt]
                 .iter()
-                .zip(model_responses[&model_b][prompt].iter())
+                .map(unescaped)
+                .zip(model_responses[&model_b][prompt].iter().map(unescaped))
             {
                 let flip = rand::random_bool(0.5);
-                println!(
-                    "Response A:\n{}",
-                    if flip { &response_b } else { &response_a }
-                );
-                println!(
-                    "Response B:\n{}",
-                    if flip { &response_a } else { &response_b }
-                );
-                print!("Which response do you prefer? (a/b): ");
-                std::io::stdout().flush()?;
-                let mut choice = String::new();
-                std::io::stdin().read_line(&mut choice)?;
-                let chose_a = choice.to_ascii_lowercase().contains('a');
-                let chose_b = choice.to_ascii_lowercase().contains('b');
-                if chose_a || (chose_b && flip) {
-                    model_scores.get_mut(&model_a).unwrap().add_assign(1);
-                } else if chose_b || (chose_a && flip) {
-                    model_scores.get_mut(&model_b).unwrap().add_assign(1);
+
+                let (response_a, response_b) = if flip {
+                    (
+                        termimad::term_text(response_b.trim_matches('"')),
+                        termimad::term_text(response_a.trim_matches('"')),
+                    )
                 } else {
-                    println!("Invalid, no score added.")
+                    (
+                        termimad::term_text(response_a.trim_matches('"')),
+                        termimad::term_text(response_b.trim_matches('"')),
+                    )
+                };
+                enum Choice {
+                    Neither,
+                    A,
+                    B,
+                    Both,
                 }
+                println!("\nResponse A:\n{response_a}");
+                println!("\nResponse B:\n{response_b}");
+                let choice = termimad::ask!(termimad::get_default_skin(),"\nWhich response do you prefer?", ('n') {
+                    ('a', "**A**") => {Choice::A}
+                    ('b', "**B**") => {Choice::B}
+                    ('n', "**N**either") => {Choice::Neither}
+                    ('t', "**T**ie") => {Choice::Both}
+                });
+                match (choice, flip) {
+                    (Choice::Neither, _) => (),
+                    (Choice::A, true) | (Choice::B, false) => {
+                        model_scores.get_mut(&model_a).unwrap().add_assign(1)
+                    }
+                    (Choice::A, false) | (Choice::B, true) => {
+                        model_scores.get_mut(&model_b).unwrap().add_assign(1)
+                    }
+                    (Choice::Both, _) => {
+                        model_scores.get_mut(&model_a).unwrap().add_assign(1);
+                        model_scores.get_mut(&model_b).unwrap().add_assign(1);
+                    }
+                };
             }
         }
     }
