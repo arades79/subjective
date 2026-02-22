@@ -99,8 +99,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     print!("Collecting responses");
     std::io::stdout().flush()?;
 
-    for model in args.model {
-        server.start(&model)?;
+    for model in args.model.iter() {
+        server.start(model)?;
 
         // Wait for server to be ready
         let cutoff_time = std::time::Instant::now() + std::time::Duration::from_mins(1);
@@ -143,20 +143,29 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             prompt_responses.insert(prompt.to_owned(), responses);
         }
-        model_responses.insert(model, prompt_responses);
+        model_responses.insert(model.to_owned(), prompt_responses);
         server.stop()?;
     }
 
-    let mut model_scores: HashMap<String, u32> = model_responses
-        .keys()
-        .map(|model| (model.to_owned(), 0))
+    let mut scores: HashMap<String, HashMap<String, u32>> = prompts
+        .iter()
+        .map(|prompt| {
+            (
+                prompt.to_owned(),
+                args.model
+                    .iter()
+                    .map(|model| (model.to_owned(), 0))
+                    .collect(),
+            )
+        })
         .collect();
 
-    let mut matchups: Vec<(String, String)> = model_responses
-        .keys()
-        .cloned()
-        .tuple_combinations()
-        .collect();
+    let mut add_score = |prompt, model| -> Option<()> {
+        Some(scores.get_mut(prompt)?.get_mut(model)?.add_assign(1))
+    };
+
+    let mut matchups: Vec<(&String, &String)> =
+        model_responses.keys().tuple_combinations().collect();
     matchups.shuffle(&mut rand::rng());
 
     println!();
@@ -164,10 +173,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     for (model_a, model_b) in matchups {
         for prompt in &prompts {
             println!("Prompt:\n{prompt}");
-            for (response_a, response_b) in model_responses[&model_a][prompt]
+            for (response_a, response_b) in model_responses[model_a][prompt]
                 .iter()
                 .map(unescaped)
-                .zip(model_responses[&model_b][prompt].iter().map(unescaped))
+                .zip(model_responses[model_b][prompt].iter().map(unescaped))
             {
                 let flip = rand::random_bool(0.5);
 
@@ -199,21 +208,30 @@ fn main() -> Result<(), Box<dyn Error>> {
                 match (choice, flip) {
                     (Choice::Neither, _) => (),
                     (Choice::A, true) | (Choice::B, false) => {
-                        model_scores.get_mut(&model_a).unwrap().add_assign(1)
+                        add_score(model_a, prompt);
                     }
                     (Choice::A, false) | (Choice::B, true) => {
-                        model_scores.get_mut(&model_b).unwrap().add_assign(1)
+                        add_score(model_b, prompt);
                     }
                     (Choice::Both, _) => {
-                        model_scores.get_mut(&model_a).unwrap().add_assign(1);
-                        model_scores.get_mut(&model_b).unwrap().add_assign(1);
+                        add_score(model_a, prompt);
+                        add_score(model_b, prompt);
                     }
                 };
             }
         }
     }
-
-    dbg!(model_scores);
+    let mut total_scores: HashMap<String, u32> = HashMap::new();
+    for (_prompt, model_scores) in &scores {
+        for (model, score) in model_scores {
+            total_scores
+                .entry(model.clone())
+                .or_default()
+                .add_assign(score);
+        }
+    }
+    dbg!(total_scores);
+    dbg!(scores);
 
     Ok(())
 }
