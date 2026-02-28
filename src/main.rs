@@ -199,7 +199,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 }
                 println!("\nResponse A:\n{response_a}");
                 println!("\nResponse B:\n{response_b}");
-                let choice = termimad::ask!(termimad::get_default_skin(),"\nWhich response do you prefer?", ('n') {
+                let choice = termimad::ask!(termimad::get_default_skin(),"# Which response do you prefer?", ('n') {
                     ('a', "**A**") => {Choice::A}
                     ('b', "**B**") => {Choice::B}
                     ('n', "**N**either") => {Choice::Neither}
@@ -208,14 +208,14 @@ fn main() -> Result<(), Box<dyn Error>> {
                 match (choice, flip) {
                     (Choice::Neither, _) => (),
                     (Choice::A, true) | (Choice::B, false) => {
-                        add_score(model_a, prompt);
+                        add_score(prompt, model_a);
                     }
                     (Choice::A, false) | (Choice::B, true) => {
-                        add_score(model_b, prompt);
+                        add_score(prompt, model_b);
                     }
                     (Choice::Both, _) => {
-                        add_score(model_a, prompt);
-                        add_score(model_b, prompt);
+                        add_score(prompt, model_a);
+                        add_score(prompt, model_b);
                     }
                 };
             }
@@ -230,8 +230,34 @@ fn main() -> Result<(), Box<dyn Error>> {
                 .add_assign(score);
         }
     }
-    dbg!(total_scores);
-    dbg!(scores);
+    let top_model = total_scores
+        .iter()
+        .max_by_key(|(_model, score)| *score)
+        .unwrap()
+        .0;
+    termimad::print_inline(&format!("\n\nYour favorite model is:\n**{top_model}**",));
+    let render_model_table = |score_map| {
+        let mut totals_table = String::from("\n| --- | --- |\n| Model | Score |\n| :-: | :-: |\n");
+        for (model, score) in score_map {
+            totals_table.push_str(&format!("| {model} | {score} |\n"));
+        }
+        totals_table.push_str("| --- | --- |\n");
+        totals_table
+    };
+    let print_details_table = || {
+        for (prompt, score_map) in &scores {
+            let table = render_model_table(score_map);
+            let text = format!("\n\t# Prompt:\n**{prompt}**\n{table}");
+            termimad::print_text(&text);
+        }
+    };
+    loop {
+        termimad::ask!(termimad::get_default_skin(), "\n\n", ('q') {
+            ('q', "**Q**uit") => {break}
+            ('t', "**T**otals") => {termimad::print_text(&render_model_table(&total_scores));}
+            ('d', "**D**etails") => {print_details_table()}
+        });
+    }
 
     Ok(())
 }
